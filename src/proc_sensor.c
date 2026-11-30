@@ -1,73 +1,119 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <dirent.h>
-#include <ctype.h>
-#include <fcntl.h>
-#include <signal.h>
 #include <sysmon_ipc.h>
 
-static volatile sig_atomic_t keep_running = 1;
+static volatile sig_atomic_t running = 1;
 
-static void handle_signal(int sig)
+static void handle_sigterm(int sig)
 {
     (void)sig;
-    keep_running = 0;
+    running = 0;
 }
 
-static int is_pid_dir(const char *name)
+static void setup_signals(void)
 {
-    if (!name || *name == '\0') return 0;
-    while (*name)
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigterm;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+}
+
+static int is_numeric_name(const char *name)
+{
+    if (!name || *name == '\0')
     {
-        if (!isdigit((unsigned char)*name)) return 0;
-        name++;
+        return 0;
+    }
+    for (size_t i = 0; name[i] != '\0'; i++)
+    {
+        if (!isdigit((unsigned char)name[i]))
+        {
+            return 0;
+        }
     }
     return 1;
 }
 
-int main(void)
+static int count_processes(ProcData *data)
 {
-    signal(SIGTERM, handle_signal);
-    signal(SIGINT, handle_signal);
-    signal(SIGPIPE, SIG_IGN);
-
-    int fifo_fd = open(PROC_FIFO_PATH, O_WRONLY);
-    if (fifo_fd < 0)
+    DIR *dir = opendir("/proc");
+    if (!dir)
     {
-        perror("proc_sensor: open FIFO failed");
-        return 1;
+        perror("proc_sensor: opendir /proc");
+        return -1;
     }
 
-    while (keep_running)
+    int count = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL)
     {
-        DIR *dir = opendir("/proc");
-        if (dir != NULL)
+        if (is_numeric_name(entry->d_name))
         {
-            int count = 0;
-            struct dirent *entry;
+            count++;
+        }
+    }
 
-            while ((entry = readdir(dir)) != NULL)
-            {
-                if (is_pid_dir(entry->d_name))
-                {
-                    count++;
-                }
-            }
-            closedir(dir);
+    closedir(dir);
+    data->total_procs = count;
+    return 0;
+}
 
-            ProcData data;
-            data.total_procs = count;
+static int send_proc_data(mqd_t mq, const ProcData *data)
+{
+    if (mq_send(mq, (const char *)data, sizeof(*data), 1) == -1)
+    {
+        if (errno == EINTR)
+        {
+            return 0;
+        }
+        perror("proc_sensor: mq_send");
+        return -1;
+    }
+    return 0;
+}
 
-            if (write(fifo_fd, &data, sizeof(ProcData)) != sizeof(ProcData))
+static void run_sensor_loop(mqd_t mq)
+{
+    while (running)
+    {
+        ProcData data;
+        if (count_processes(&data) == 0)
+        {
+            if (send_proc_data(mq, &data) != 0)
             {
                 break;
             }
         }
         sleep(1);
     }
+}
 
-    close(fifo_fd);
-    return 0;
+int main(void)
+{
+    setup_signals();
+
+    mqd_t mq = mq_open(PROC_QUEUE_NAME, O_WRONLY);
+    if (mq == (mqd_t)-1)
+    {
+        perror("proc_sensor: mq_open");
+        return EXIT_FAILURE;
+    }
+
+    run_sensor_loop(mq);
+
+    mq_close(mq);
+    return EXIT_SUCCESS;
 }

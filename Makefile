@@ -1,13 +1,25 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -Iinc
+CC      = gcc
+CFLAGS  = -Wall -Wextra -g -Iinc
+LDFLAGS = -lrt
 
-BINS = bin/sysmond bin/mem_sensor bin/cpu_sensor bin/proc_sensor
+BIN_DIR = bin
+SRC_DIR = src
+INC_DIR = inc
 
-all: $(BINS)
+TARGETS = $(BIN_DIR)/sysmond \
+          $(BIN_DIR)/mem_sensor \
+          $(BIN_DIR)/cpu_sensor \
+          $(BIN_DIR)/proc_sensor
 
-bin/%: src/%.c inc/sysmon_ipc.h
-	@mkdir -p bin
-	$(CC) $(CFLAGS) $< -o $@
+.PHONY: all clean
+
+all: $(BIN_DIR) $(TARGETS)
+
+$(BIN_DIR):
+	mkdir -p $(BIN_DIR)
+
+$(BIN_DIR)/%: $(SRC_DIR)/%.c $(INC_DIR)/sysmon_ipc.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 clean:
-	rm -rf bin /tmp/sysmon_*.fifo
+	rm -rf $(BIN_DIR)
