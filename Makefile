@@ -1,15 +1,25 @@
-CC = gcc
-CFLAGS = -Wall -Wextra -Iinc -pthread
-LDFLAGS = -pthread
+CC      = gcc
+CFLAGS  = -Wall -Wextra -g -Iinc
+LDFLAGS = -lrt
 
-TARGET = bin/sysmond
-SRC = src/sysmond.c
+BIN_DIR = bin
+SRC_DIR = src
+INC_DIR = inc
 
-all: $(TARGET)
+TARGETS = $(BIN_DIR)/sysmond \
+          $(BIN_DIR)/mem_sensor \
+          $(BIN_DIR)/cpu_sensor \
+          $(BIN_DIR)/proc_sensor
 
-$(TARGET): $(SRC) inc/sysmon.h
-	@mkdir -p bin
-	$(CC) $(CFLAGS) $(SRC) -o $(TARGET) $(LDFLAGS)
+.PHONY: all clean
+
+all: $(BIN_DIR) $(TARGETS)
+
+$(BIN_DIR):
+	mkdir -p $(BIN_DIR)
+
+$(BIN_DIR)/%: $(SRC_DIR)/%.c $(INC_DIR)/sysmon_ipc.h
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 clean:
-	rm -rf bin
+	rm -rf $(BIN_DIR)

@@ -1,73 +1,160 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-#include <sys/stat.h>
-#include <errno.h>
+#include <sysmon_ipc.h>
 
-#define INTERVAL_SEC 2
-#define MEMINFO_PATH "/proc/meminfo"
-#define OUTPUT_DIR   "/tmp/sysmon"
-#define OUTPUT_FILE  "/tmp/sysmon/mem.dat"
+#define MEM_SAMPLE_PRIORITY 1u
+#define POLL_INTERVAL_SEC   1u
+#define PROC_MEMINFO_PATH   "/proc/meminfo"
+#define MEMINFO_LINE_MAX    256
 
-int collect_mem_metrics(void)
+static volatile sig_atomic_t keep_running = 1;
+
+static void on_shutdown_signal_received(int signum)
 {
-	FILE *fp_in = NULL;
-	FILE *fp_out = NULL;
-	char line[256];
-	int err = 0;
+    (void)signum;
+    keep_running = 0;
+}
 
-	unsigned long mem_total = 0;
-	unsigned long mem_free = 0;
-	unsigned long mem_available = 0;
-	unsigned long swap_total = 0;
-	unsigned long swap_free = 0;
+static int setup_shutdown_signal_handlers(void)
+{
+    struct sigaction action;
 
-	fp_in = fopen(MEMINFO_PATH, "r");
-	if (!fp_in)
-	{
-		perror("fopen /proc/meminfo");
-		return -errno;
-	}
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = on_shutdown_signal_received;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
 
-	while (fgets(line, sizeof(line), fp_in) != NULL)
-	{
-		sscanf(line, "MemTotal: %lu kB", &mem_total);
-		sscanf(line, "MemFree: %lu kB", &mem_free);
-		sscanf(line, "MemAvailable: %lu kB", &mem_available);
-		sscanf(line, "SwapTotal: %lu kB", &swap_total);
-		sscanf(line, "SwapFree: %lu kB", &swap_free);
-	}
+    if (sigaction(SIGTERM, &action, NULL) == -1)
+    {
+        perror("mem_sensor: sigaction(SIGTERM)");
+        return -1;
+    }
+    if (sigaction(SIGINT, &action, NULL) == -1)
+    {
+        perror("mem_sensor: sigaction(SIGINT)");
+        return -1;
+    }
+    return 0;
+}
 
-	fp_out = fopen(OUTPUT_FILE, "w");
-	if (!fp_out)
-	{
-		perror("fopen /tmp/sysmon/mem.dat");
-		err = -errno;
-		goto close_in;
-	}
+static void parse_meminfo_line(const char *line, MemData *metrics)
+{
+    long value_kb = 0;
 
-	fprintf(fp_out, "MemTotal:     %lu kB\n", mem_total);
-	fprintf(fp_out, "MemFree:      %lu kB\n", mem_free);
-	fprintf(fp_out, "MemAvailable: %lu kB\n", mem_available);
-	fprintf(fp_out, "SwapTotal:    %lu kB\n", swap_total);
-	fprintf(fp_out, "SwapFree:     %lu kB\n", swap_free);
+    if (sscanf(line, "MemTotal: %ld", &value_kb) == 1)
+    {
+        metrics->mem_total = value_kb;
+    }
+    else if (sscanf(line, "MemFree: %ld", &value_kb) == 1)
+    {
+        metrics->mem_free = value_kb;
+    }
+    else if (sscanf(line, "MemAvailable: %ld", &value_kb) == 1)
+    {
+        metrics->mem_avail = value_kb;
+    }
+    else if (sscanf(line, "SwapTotal: %ld", &value_kb) == 1)
+    {
+        metrics->swap_total = value_kb;
+    }
+    else if (sscanf(line, "SwapFree: %ld", &value_kb) == 1)
+    {
+        metrics->swap_free = value_kb;
+    }
+}
 
-	fclose(fp_out);
+static int collect_memory_metrics(MemData *metrics)
+{
+    FILE *fp = fopen(PROC_MEMINFO_PATH, "r");
+    if (!fp)
+    {
+        perror("mem_sensor: fopen /proc/meminfo");
+        return -1;
+    }
 
-close_in:
-	fclose(fp_in);
-	return err;
+    memset(metrics, 0, sizeof(*metrics));
+
+    char line[MEMINFO_LINE_MAX];
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        parse_meminfo_line(line, metrics);
+    }
+
+    if (fclose(fp) != 0)
+    {
+        perror("mem_sensor: fclose /proc/meminfo");
+        return -1;
+    }
+    return 0;
+}
+
+static int send_memory_sample(mqd_t queue_fd, const MemData *metrics)
+{
+    if (mq_send(queue_fd, (const char *)metrics, sizeof(*metrics),
+                MEM_SAMPLE_PRIORITY) == -1)
+    {
+        if (errno == EINTR)
+        {
+            return 1;
+        }
+        perror("mem_sensor: mq_send");
+        return -1;
+    }
+    return 0;
+}
+
+static int run_memory_sensor_loop(mqd_t queue_fd)
+{
+    while (keep_running)
+    {
+        MemData metrics;
+        if (collect_memory_metrics(&metrics) == 0)
+        {
+            int send_status = send_memory_sample(queue_fd, &metrics);
+            if (send_status != 0)
+            {
+                return (send_status > 0) ? 0 : -1;
+            }
+        }
+        if (!keep_running)
+        {
+            break;
+        }
+        sleep(POLL_INTERVAL_SEC);
+    }
+    return 0;
 }
 
 int main(void)
 {
-	mkdir(OUTPUT_DIR, 0777);
+    if (setup_shutdown_signal_handlers() != 0)
+    {
+        return EXIT_FAILURE;
+    }
 
-	while (1)
-	{
-		collect_mem_metrics();
-		sleep(INTERVAL_SEC);
-	}
+    mqd_t queue_fd = mq_open(MEM_QUEUE_NAME, O_WRONLY);
+    if (queue_fd == (mqd_t)-1)
+    {
+        perror("mem_sensor: mq_open");
+        return EXIT_FAILURE;
+    }
 
-	return 0;
+    int loop_status = run_memory_sensor_loop(queue_fd);
+
+    if (mq_close(queue_fd) == -1)
+    {
+        perror("mem_sensor: mq_close");
+        return EXIT_FAILURE;
+    }
+
+    return (loop_status == 0) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
+

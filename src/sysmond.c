@@ -1,199 +1,273 @@
-#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
 
+#include <errno.h>
+#include <fcntl.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
-#include <dirent.h>
-#include <ctype.h>
-#include <signal.h>
-#include <sysmon.h>
+#include <sysmon_ipc.h>
 
-static volatile sig_atomic_t keep_running = 1;
-static SystemState sys_state;
+extern char **environ;
 
-void handle_sigint(int sig)
+static volatile sig_atomic_t running = 1;
+
+static void handle_shutdown_signal(int sig)
 {
     (void)sig;
-    keep_running = 0;
-    pthread_cond_broadcast(&sys_state.alert_cond);
+    running = 0;
 }
 
-static int is_pid_dir(const char *name)
+static void setup_signals(void)
 {
-    if (!name || *name == '\0') return 0;
-    while (*name)
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_shutdown_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+}
+
+static mqd_t create_queue(const char *name, long msgsize)
+{
+    struct mq_attr attr;
+    memset(&attr, 0, sizeof(attr));
+    attr.mq_flags = 0;
+    attr.mq_maxmsg = MAX_MESSAGES;
+    attr.mq_msgsize = msgsize;
+    attr.mq_curmsgs = 0;
+
+    if (mq_unlink(name) == -1 && errno != ENOENT)
     {
-        if (!isdigit((unsigned char)*name)) return 0;
-        ++name;
+        perror("sysmond: mq_unlink (stale cleanup)");
+    }
+
+    mqd_t mq = mq_open(name, O_CREAT | O_RDONLY, 0666, &attr);
+    if (mq == (mqd_t)-1)
+    {
+        perror("sysmond: mq_open");
+    }
+    return mq;
+}
+
+static int init_queues(mqd_t *mem_mq, mqd_t *cpu_mq, mqd_t *proc_mq)
+{
+    *mem_mq = create_queue(MEM_QUEUE_NAME, sizeof(MemData));
+    *cpu_mq = create_queue(CPU_QUEUE_NAME, sizeof(CpuData));
+    *proc_mq = create_queue(PROC_QUEUE_NAME, sizeof(ProcData));
+
+    if (*mem_mq == (mqd_t)-1 || *cpu_mq == (mqd_t)-1 || *proc_mq == (mqd_t)-1)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+static void close_inherited_queues(mqd_t mem_mq, mqd_t cpu_mq, mqd_t proc_mq)
+{
+    if (mem_mq != (mqd_t)-1)
+    {
+        mq_close(mem_mq);
+    }
+    if (cpu_mq != (mqd_t)-1)
+    {
+        mq_close(cpu_mq);
+    }
+    if (proc_mq != (mqd_t)-1)
+    {
+        mq_close(proc_mq);
+    }
+}
+
+static pid_t spawn_sensor(const char *path,
+                          mqd_t mem_mq, mqd_t cpu_mq, mqd_t proc_mq)
+{
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        perror("sysmond: fork");
+        return -1;
+    }
+
+    if (pid == 0)
+    {
+        close_inherited_queues(mem_mq, cpu_mq, proc_mq);
+        char *argv[] = { (char *)path, NULL };
+        execve(path, argv, environ);
+        perror("sysmond: execve");
+        _exit(EXIT_FAILURE);
+    }
+
+    return pid;
+}
+
+static int spawn_all_sensors(pid_t *mem_pid, pid_t *cpu_pid, pid_t *proc_pid,
+                             mqd_t mem_mq, mqd_t cpu_mq, mqd_t proc_mq)
+{
+    *mem_pid = spawn_sensor("./bin/mem_sensor", mem_mq, cpu_mq, proc_mq);
+    *cpu_pid = spawn_sensor("./bin/cpu_sensor", mem_mq, cpu_mq, proc_mq);
+    *proc_pid = spawn_sensor("./bin/proc_sensor", mem_mq, cpu_mq, proc_mq);
+
+    if (*mem_pid < 0 || *cpu_pid < 0 || *proc_pid < 0)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+static void print_memory_section(const MemData *mem, unsigned int mem_prio)
+{
+    printf("------------------------------------------------------------\n");
+    printf("[MEMORY]    (priority = %u)\n", mem_prio);
+    printf("  Total: %ld kB | Free: %ld kB | Available: %ld kB\n",
+           mem->mem_total, mem->mem_free, mem->mem_avail);
+    printf("  Swap Total: %ld kB | Swap Free: %ld kB\n",
+           mem->swap_total, mem->swap_free);
+}
+
+static void print_cpu_section(const CpuData *cpu, unsigned int cpu_prio)
+{
+    printf("------------------------------------------------------------\n");
+    printf("[CPU LOAD]  (priority = %u)%s\n",
+           cpu_prio, (cpu_prio >= 10) ? "  [HIGH LOAD]" : "");
+    printf("  1m: %.2f | 5m: %.2f | 15m: %.2f\n",
+           cpu->load1, cpu->load5, cpu->load15);
+}
+
+static void print_proc_section(const ProcData *proc, unsigned int proc_prio)
+{
+    printf("------------------------------------------------------------\n");
+    printf("[PROCESSES] (priority = %u)\n", proc_prio);
+    printf("  Active processes: %d\n", proc->total_procs);
+}
+
+static void display_dashboard(pid_t mem_pid, pid_t cpu_pid, pid_t proc_pid,
+                              const MemData *mem, unsigned int mem_prio,
+                              const CpuData *cpu, unsigned int cpu_prio,
+                              const ProcData *proc, unsigned int proc_prio)
+{
+    printf("\033[H\033[J");
+    printf("============================================================\n");
+    printf("   SYSMOND - Phase 4 (POSIX Message Queues Supervisor)      \n");
+    printf("============================================================\n");
+    printf("Supervisor PID: %d\n", getpid());
+    printf("Child PIDs    : mem=%d | cpu=%d | proc=%d\n",
+           mem_pid, cpu_pid, proc_pid);
+    print_memory_section(mem, mem_prio);
+    print_cpu_section(cpu, cpu_prio);
+    print_proc_section(proc, proc_prio);
+    printf("============================================================\n");
+    printf("Press Ctrl+C to terminate cleanly...\n");
+    fflush(stdout);
+}
+
+static int receive_one(mqd_t mq, void *buf, size_t size,
+                       unsigned int *prio, const char *label)
+{
+    if (mq_receive(mq, (char *)buf, size, prio) == -1)
+    {
+        if (errno == EINTR)
+        {
+            return 0;
+        }
+        perror(label);
+        return -1;
     }
     return 1;
 }
 
-void *mem_sensor_thread(void *arg)
+static void run_supervisor_loop(mqd_t mem_mq, mqd_t cpu_mq, mqd_t proc_mq,
+                                pid_t mem_pid, pid_t cpu_pid, pid_t proc_pid)
 {
-    SystemState *state = (SystemState *)arg;
+    MemData mem_data;
+    CpuData cpu_data;
+    ProcData proc_data;
+    unsigned int mem_prio = 0;
+    unsigned int cpu_prio = 0;
+    unsigned int proc_prio = 0;
 
-    while (keep_running)
+    while (running)
     {
-        FILE *fp = fopen("/proc/meminfo", "r");
-        if (fp != NULL)
+        if (receive_one(mem_mq, &mem_data, sizeof(mem_data),
+                        &mem_prio, "sysmond: mq_receive(mem)") <= 0)
         {
-            char line[256];
-            long total = 0, free_mem = 0, avail = 0, s_total = 0, s_free = 0;
-
-
-            while (fgets(line, sizeof(line), fp))
-            {
-                sscanf(line, "MemTotal: %ld kB", &total);
-                sscanf(line, "MemFree: %ld kB", &free_mem);
-                sscanf(line, "MemAvailable: %ld kB", &avail);
-                sscanf(line, "SwapTotal: %ld kB", &s_total);
-                sscanf(line, "SwapFree: %ld kB", &s_free);
-            }
-            fclose(fp);
-
-            pthread_mutex_lock(&state->lock);
-            state->mem_total = total;
-            state->mem_free = free_mem;
-            state->mem_avail = avail;
-            state->swap_total = s_total;
-            state->swap_free = s_free;
-            pthread_mutex_unlock(&state->lock);
+            break;
         }
-        sleep(1);
-    }
-    return NULL;
-}
-
-void *cpu_sensor_thread(void *arg)
-{
-    SystemState *state = (SystemState *)arg;
-
-    while (keep_running)
-{
-        FILE *fp = fopen("/proc/loadavg", "r");
-        if (fp != NULL)
+        if (receive_one(cpu_mq, &cpu_data, sizeof(cpu_data),
+                        &cpu_prio, "sysmond: mq_receive(cpu)") <= 0)
         {
-            double l1 = 0.0, l5 = 0.0, l15 = 0.0;
-            if (fscanf(fp, "%lf %lf %lf", &l1, &l5, &l15) == 3)
-            {
-                pthread_mutex_lock(&state->lock);
-                state->load1 = l1;
-                state->load5 = l5;
-                state->load15 = l15;
-                pthread_mutex_unlock(&state->lock);
-
-                if (l1 > 1.50)
-	        {
-                    pthread_cond_signal(&state->alert_cond);
-                }
-            }
-            fclose(fp);
+            break;
         }
-        sleep(1);
-    }
-    return NULL;
-}
-
-void *proc_sensor_thread(void *arg)
-{
-    SystemState *state = (SystemState *)arg;
-
-    while (keep_running)
-    {
-        DIR *dir = opendir("/proc");
-        if (dir != NULL)
-	{
-            int count = 0;
-            struct dirent *entry;
-
-            while ((entry = readdir(dir)) != NULL)
-	    {
-                if (is_pid_dir(entry->d_name))
-		{
-                    count++;
-                }
-            }
-            closedir(dir);
-
-            pthread_mutex_lock(&state->lock);
-            state->total_procs = count;
-            pthread_mutex_unlock(&state->lock);
-        }
-        sleep(1);
-    }
-    return NULL;
-}
-
-void *alert_thread(void *arg)
-{
-    SystemState *state = (SystemState *)arg;
-
-    while (keep_running)
-    {
-        pthread_mutex_lock(&state->lock);
-        pthread_cond_wait(&state->alert_cond, &state->lock);
-
-        if (!keep_running)
-	{
-            pthread_mutex_unlock(&state->lock);
+        if (receive_one(proc_mq, &proc_data, sizeof(proc_data),
+                        &proc_prio, "sysmond: mq_receive(proc)") <= 0)
+        {
             break;
         }
 
-        if (state->load1 > 1.50)
-	{
-            fprintf(stderr, "\033[1;31m[ALERT] High CPU Load detected! 1-min load average: %.2f (Threshold: 1.50)\033[0m\n", state->load1);
-        }
-        pthread_mutex_unlock(&state->lock);
+        display_dashboard(mem_pid, cpu_pid, proc_pid,
+                          &mem_data, mem_prio,
+                          &cpu_data, cpu_prio,
+                          &proc_data, proc_prio);
     }
-    return NULL;
+}
+
+static void stop_and_reap_sensors(pid_t mem_pid, pid_t cpu_pid, pid_t proc_pid)
+{
+    pid_t pids[3] = { mem_pid, cpu_pid, proc_pid };
+    for (int i = 0; i < 3; i++)
+    {
+        if (pids[i] > 0)
+        {
+            kill(pids[i], SIGTERM);
+        }
+    }
+    for (int i = 0; i < 3; i++)
+    {
+        if (pids[i] > 0)
+        {
+            while (waitpid(pids[i], NULL, 0) == -1 && errno == EINTR)
+            {
+            }
+        }
+    }
+}
+
+static void cleanup_all(mqd_t mem_mq, mqd_t cpu_mq, mqd_t proc_mq,
+                        pid_t mem_pid, pid_t cpu_pid, pid_t proc_pid)
+{
+    printf("\nShutting down sysmond cleanly...\n");
+    stop_and_reap_sensors(mem_pid, cpu_pid, proc_pid);
+    close_inherited_queues(mem_mq, cpu_mq, proc_mq);
+    mq_unlink(MEM_QUEUE_NAME);
+    mq_unlink(CPU_QUEUE_NAME);
+    mq_unlink(PROC_QUEUE_NAME);
+    printf("Shutdown complete: all sensors reaped and queues unlinked.\n");
 }
 
 int main(void)
 {
-    signal(SIGINT, handle_sigint);
+    setup_signals();
 
-    memset(&sys_state, 0, sizeof(SystemState));
-    pthread_mutex_init(&sys_state.lock, NULL);
-    pthread_cond_init(&sys_state.alert_cond, NULL);
+    mqd_t mem_mq = (mqd_t)-1;
+    mqd_t cpu_mq = (mqd_t)-1;
+    mqd_t proc_mq = (mqd_t)-1;
+    pid_t mem_pid = -1;
+    pid_t cpu_pid = -1;
+    pid_t proc_pid = -1;
 
-    pthread_t mem_tid, cpu_tid, proc_tid, alert_tid;
-
-    pthread_create(&mem_tid, NULL, mem_sensor_thread, &sys_state);
-    pthread_create(&cpu_tid, NULL, cpu_sensor_thread, &sys_state);
-    pthread_create(&proc_tid, NULL, proc_sensor_thread, &sys_state);
-    pthread_create(&alert_tid, NULL, alert_thread, &sys_state);
-
-    while (keep_running)
+    if (init_queues(&mem_mq, &cpu_mq, &proc_mq) == 0 &&
+        spawn_all_sensors(&mem_pid, &cpu_pid, &proc_pid,
+                          mem_mq, cpu_mq, proc_mq) == 0)
     {
-        pthread_mutex_lock(&sys_state.lock);
-        SystemState snapshot = sys_state;
-        pthread_mutex_unlock(&sys_state.lock);
-
-        printf("\033[2J\033[H");
-        printf("SYSMOND - MULTI-THREADED MONITOR           \n");
-        printf("[MEMORY]  Total: %ld kB | Free: %ld kB | Avail: %ld kB\n",
-               snapshot.mem_total, snapshot.mem_free, snapshot.mem_avail);
-        printf("[SWAP]    Total: %ld kB | Free: %ld kB\n",
-               snapshot.swap_total, snapshot.swap_free);
-        printf("[CPU]     Load Avg (1m / 5m / 15m): %.2f / %.2f / %.2f\n",
-               snapshot.load1, snapshot.load5, snapshot.load15);
-        printf("[PROCS]   Total Active Processes: %d\n",
-               snapshot.total_procs);
-        printf("Press Ctrl+C to stop...\n");
-
-        sleep(2);
+        run_supervisor_loop(mem_mq, cpu_mq, proc_mq,
+                            mem_pid, cpu_pid, proc_pid);
     }
 
-    pthread_join(mem_tid, NULL);
-    pthread_join(cpu_tid, NULL);
-    pthread_join(proc_tid, NULL);
-    pthread_join(alert_tid, NULL);
-
-    pthread_mutex_destroy(&sys_state.lock);
-    pthread_cond_destroy(&sys_state.alert_cond);
-
-    printf("\nShutting down sysmond cleanly.\n");
-    return 0;
+    cleanup_all(mem_mq, cpu_mq, proc_mq, mem_pid, cpu_pid, proc_pid);
+    return EXIT_SUCCESS;
 }

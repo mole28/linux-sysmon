@@ -1,73 +1,102 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <fcntl.h>
+#include <mqueue.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-#include <sys/stat.h>
-#include <errno.h>
+#include <sysmon_ipc.h>
 
-#define INTERVAL_SEC 2
-#define LOADAVG_PATH "/proc/loadavg"
-#define OUTPUT_DIR   "/tmp/sysmon"
-#define OUTPUT_FILE  "/tmp/sysmon/cpu.dat"
+static volatile sig_atomic_t running = 1;
 
-int collect_cpu_metrics(void)
+static void handle_sigterm(int sig)
 {
-	FILE *fp_in = NULL;
-	FILE *fp_out = NULL;
-	char line[256];
-	int err = 0;
+    (void)sig;
+    running = 0;
+}
 
-	float load_1 = 0.0f;
-	float load_5 = 0.0f;
-	float load_15 = 0.0f;
+static void setup_signals(void)
+{
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_sigterm;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    sigaction(SIGTERM, &sa, NULL);
+    sigaction(SIGINT, &sa, NULL);
+}
 
-	fp_in = fopen(LOADAVG_PATH, "r");
-	if (!fp_in)
-	{
-		perror("fopen /proc/loadavg");
-		return -errno;
-	}
+static int read_loadavg(CpuData *data)
+{
+    FILE *fp = fopen("/proc/loadavg", "r");
+    if (!fp)
+    {
+        perror("cpu_sensor: fopen /proc/loadavg");
+        return -1;
+    }
 
-	if (fgets(line, sizeof(line), fp_in) == NULL)
-	{
-		perror("fgets /proc/loadavg");
-		err = -EIO;
-		goto close_in;
-	}
+    int parsed = fscanf(fp, "%lf %lf %lf",
+                        &data->load1, &data->load5, &data->load15);
+    fclose(fp);
+    return (parsed == 3) ? 0 : -1;
+}
 
-	if (sscanf(line, "%f %f %f", &load_1, &load_5, &load_15) != 3)
-	{
-		fprintf(stderr, "Error parsing /proc/loadavg\n");
-		err = -EINVAL;
-		goto close_in;
-	}
+static unsigned int calc_priority(const CpuData *data)
+{
+    if (data->load1 > 1.50)
+    {
+        return 10;
+    }
+    return 1;
+}
 
-	fp_out = fopen(OUTPUT_FILE, "w");
-	if (!fp_out)
-	{
-		perror("fopen /tmp/sysmon/cpu.dat");
-		err = -errno;
-		goto close_in;
-	}
+static int send_cpu_data(mqd_t mq, const CpuData *data)
+{
+    unsigned int prio = calc_priority(data);
+    if (mq_send(mq, (const char *)data, sizeof(*data), prio) == -1)
+    {
+        if (errno == EINTR)
+        {
+            return 0;
+        }
+        perror("cpu_sensor: mq_send");
+        return -1;
+    }
+    return 0;
+}
 
-	fprintf(fp_out, "CPU Load (1m, 5m, 15m): %.2f, %.2f, %.2f\n",
-		load_1, load_5, load_15);
-
-	fclose(fp_out);
-
-close_in:
-	fclose(fp_in);
-	return err;
+static void run_sensor_loop(mqd_t mq)
+{
+    while (running)
+    {
+        CpuData data;
+        if (read_loadavg(&data) == 0)
+        {
+            if (send_cpu_data(mq, &data) != 0)
+            {
+                break;
+            }
+        }
+        sleep(1);
+    }
 }
 
 int main(void)
 {
-	mkdir(OUTPUT_DIR, 0777);
+    setup_signals();
 
-	while (1)
-	{
-		collect_cpu_metrics();
-		sleep(INTERVAL_SEC);
-	}
+    mqd_t mq = mq_open(CPU_QUEUE_NAME, O_WRONLY);
+    if (mq == (mqd_t)-1)
+    {
+        perror("cpu_sensor: mq_open");
+        return EXIT_FAILURE;
+    }
 
-	return 0;
+    run_sensor_loop(mq);
+
+    mq_close(mq);
+    return EXIT_SUCCESS;
 }
