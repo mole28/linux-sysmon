@@ -1,0 +1,3 @@
+aarch64-linux-gcc -Wall -Wextra -O2 bme280_read.c -o bme280_read -lm
+./bme280_read 0x76 /dev/i2c-1
+addr=0x76 chip_id=0x60 | Temp: 20.76 C | Humidity: 63.77 %RH | Pressure: 1010.21 hPa
